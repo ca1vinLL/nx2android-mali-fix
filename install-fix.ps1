@@ -1,7 +1,9 @@
 # Mali black-screen fix for nx2android v0.5.0 (GL depth convention without VK_EXT_depth_clip_control).
-# Usage (from this folder):  powershell -ExecutionPolicy Bypass -File .\install-fix.ps1
-#                    undo:   powershell -ExecutionPolicy Bypass -File .\install-fix.ps1 -Undo
-# Optional: -Root 'E:\nx2android'  -Package 'org.nx2a.zeldatearsofthekingdom'
+# Works for any game installed with nx2android v0.5.0; -Package names the game's app (default: Tears of the Kingdom).
+# Usage (from this folder):  powershell -ExecutionPolicy Bypass -File .\install-fix.ps1 -Package 'org.nx2a.<game>'
+#                    undo:   powershell -ExecutionPolicy Bypass -File .\install-fix.ps1 -Package 'org.nx2a.<game>' -Undo
+# Optional: -Root 'E:\nx2android'  (where nx2android.exe is)
+# List the installed nx2android games:  & "$env:APPDATA\nx2android\toolchains\platform-tools\adb.exe" shell pm list packages nx2a
 param(
     [string]$Root = 'E:\nx2android',
     [string]$Package = 'org.nx2a.zeldatearsofthekingdom',
@@ -55,20 +57,18 @@ if ($Undo) {
     }
 }
 
-# 3. env.txt back to the profile's rows (drops the test switches: DM_VK_NOCULL, DM_VK_NO_ZEROCOPY, ...)
-& $adb shell "if [ -f '$dir/env.txt.before-depth' ]; then cp '$dir/env.txt.before-depth' '$dir/env.txt'; fi; cat '$dir/env.txt'"
-
-# 4. rebuild libdmhost.so from nxnative and install it over the app (game data and saves stay)
+# 3. rebuild libdmhost.so from nxnative and install it over the app (game data and saves stay)
 & $adb shell am force-stop $Package
 & $exe -m porter host --package $Package
 if ($LASTEXITCODE -ne 0) { throw "porter host failed (exit code $LASTEXITCODE)" }
 if ($Undo) { Write-Host 'Undone: the original host is installed again.' -ForegroundColor Green; exit 0 }
 
-# 5. start the game, wait, pull its log
+# 4. start the game, wait, pull its log
 & $adb shell monkey -p $Package -c android.intent.category.LAUNCHER 1 | Out-Null
 Write-Host 'Game started: watch the tablet. Pulling the log in 60 s ...' -ForegroundColor Green
 Start-Sleep -Seconds 60
-$log = Join-Path ([Environment]::GetFolderPath('Desktop')) 'TOTK-fix-log.txt'
+$log = Join-Path ([Environment]::GetFolderPath('Desktop')) "$Package-fix-log.txt"
 & $adb pull "$dir/log.txt" $log
-Select-String -LiteralPath $log -Pattern 'depth: GL-convention|z remap 1|\[RED\]' | Select-Object -First 20
+Select-String -LiteralPath $log -Pattern 'depth mode near|depth: GL-convention|z remap 1|depth_clip_control|\[RED\]' | Select-Object -First 20
+# 'depth mode near=-w (GL)' and 'no VK_EXT_depth_clip_control' both present: this game needed the fix (and now has it)
 Write-Host "Log: $log" -ForegroundColor Green
