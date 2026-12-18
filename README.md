@@ -54,6 +54,8 @@ gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5
 
 ## 安装（Windows）
 
+> 游戏还没装到设备上，或者 nx2android 的 **Install on device** 按钮变灰、安装失败：先看 [手动安装.md](手动安装.md)，里面有命令行安装方法和设备连接的排查步骤。
+
 前提：
 
 - 用的是 nx2android **v0.5.0**（脚本会核对源码文件的 SHA-256，版本不对就什么都不改）；
