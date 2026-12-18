@@ -1,0 +1,149 @@
+--- a/nxnative/dm/android/gfx_vk_shader.c
++++ b/nxnative/dm/android/gfx_vk_shader.c
+@@ -583,6 +583,70 @@
+         memcpy(&o[no], &w[i], n * 4); no += n; i += n; }
+     o[3] = c.bound; *onw = no; free(c.nt); return o;
+ }
++// The GL depth convention (nvnDeviceSetDepthMode near = -w: clip z in [-w, w]) on a device without VK_EXT_depth_clip_control (Arm's Mali drivers): Vulkan clips
++// z < 0, so the last vertex stage of such a pipeline ends with z' = z/2 + w/2, which gives the window z NVN gives, (z_ndc + 1) / 2 over the depth range, as
++// negativeOneToOne does where the device has it (iOS's Metal does the same: dmsh_build.py vs_depth). Inserted before each OpReturn of a vertex or tessellation
++// evaluation entry point, before each OpEmitVertex / OpEmitStreamVertex of a geometry one. Tears of the Kingdom on a Mali-G2-Ultra (Xiaomi XRING O3): every
++// geometry with z < 0 was clipped, among it the final 1280x720 → window quad, and the screen stayed black (sound, input and the overlay as usual)
++static uint32_t *spv_z_remap(const uint32_t *w, uint32_t nw, uint32_t *onw) {
++    spvi c = {.w = w, .fn = nw, .bound = w[3]};
++    uint32_t model = ~0u, epfn = 0, dvar[8], ndvar = 0, mblk[8], mmem[8], nm = 0, var = 0, mem = 0, hasmem = 0;
++    for (uint32_t i = 5; i < nw;) { uint32_t n = w[i] >> 16, op = w[i] & 0xffff; if (!n || i + n > nw) return NULL;
++        if (op == 15) { if (epfn || n < 3) return NULL; model = w[i + 1]; epfn = w[i + 2]; }   // one entry point
++        if (op == 71 && n >= 4 && w[i + 2] == 11 && w[i + 3] == 0 && ndvar < 8) dvar[ndvar++] = w[i + 1];   // OpDecorate BuiltIn Position
++        if (op == 72 && n >= 5 && w[i + 3] == 11 && w[i + 4] == 0 && nm < 8) { mblk[nm] = w[i + 1]; mmem[nm++] = w[i + 2]; }   // OpMemberDecorate BuiltIn Position
++        if (op == 54) { c.fn = i; break; }   // the first OpFunction
++        i += n; }
++    if (!epfn || c.fn == nw || (model != 0 && model != 2 && model != 3)) return NULL;   // Vertex, TessellationEvaluation, Geometry
++    // the Output variable that holds the position: decorated itself, or of a block type with a Position member (a geometry shader's gl_in is Input: left out)
++    for (uint32_t i = 5; i < c.fn && !var;) { uint32_t n = w[i] >> 16;
++        if ((w[i] & 0xffff) == 59 && n >= 4 && w[i + 3] == 3) {   // OpVariable Output
++            for (uint32_t k = 0; k < ndvar; k++) if (dvar[k] == w[i + 2]) var = w[i + 2];
++            for (uint32_t j = 5; !var && j < i;) { uint32_t m = w[j] >> 16; if (!m) break;
++                if ((w[j] & 0xffff) == 32 && m == 4 && w[j + 1] == w[i + 1] && w[j + 2] == 3)   // its OpTypePointer Output
++                    for (uint32_t k = 0; k < nm; k++) if (mblk[k] == w[j + 3]) { var = w[i + 2]; mem = mmem[k]; hasmem = 1; }
++                j += m; } }
++        i += n; }
++    if (!var) return NULL;
++    c.nt = malloc(4096 * 4); if (!c.nt) return NULL;
++    uint32_t o32[1] = {32}, f32 = spvi_decl(&c, 22, o32, 1, 1);   // OpTypeFloat 32
++    uint32_t ov4[2] = {f32, 4}, v4 = spvi_decl(&c, 23, ov4, 2, 1);   // OpTypeVector float 4
++    uint32_t op4[2] = {3, v4}, pout4 = spvi_decl(&c, 32, op4, 2, 1);   // OpTypePointer Output vec4
++    uint32_t i32 = hasmem ? spvi_scalar(&c, 2) : 0, cm = 0, chalf = 0;
++    if (!f32 || !v4 || !pout4 || (hasmem && !i32) || c.nnt + 8 > 4096) { free(c.nt); return NULL; }
++    for (uint32_t i = 5; i < c.fn;) { uint32_t n = w[i] >> 16;
++        if ((w[i] & 0xffff) == 43 && n == 4) {   // OpConstant: 0.5, the member's index
++            if (w[i + 1] == f32 && w[i + 3] == 0x3f000000u) chalf = w[i + 2];
++            if (hasmem && w[i + 1] == i32 && w[i + 3] == mem) cm = w[i + 2]; }
++        i += n; }
++    if (!chalf) { chalf = c.bound++; uint32_t d[4] = {4u << 16 | 43, f32, chalf, 0x3f000000u}; memcpy(&c.nt[c.nnt], d, sizeof d); c.nnt += 4; }
++    if (hasmem && !cm) { cm = c.bound++; uint32_t d[4] = {4u << 16 | 43, i32, cm, mem}; memcpy(&c.nt[c.nnt], d, sizeof d); c.nnt += 4; }
++    uint32_t nsite = 0; int in_ep = 0;
++    for (uint32_t i = c.fn; i < nw;) { uint32_t n = w[i] >> 16, op = w[i] & 0xffff; if (!n || i + n > nw) { free(c.nt); return NULL; }
++        if (op == 54) in_ep = w[i + 2] == epfn; else if (op == 56) in_ep = 0;   // OpFunction / OpFunctionEnd
++        nsite += model == 3 ? (op == 218 || op == 220) : (op == 253 && in_ep);   // OpEmitVertex / OpEmitStreamVertex; OpReturn
++        i += n; }
++    if (!nsite) { free(c.nt); return NULL; }
++    uint32_t *o = malloc(((size_t)nw + c.nnt + 40 * (size_t)nsite) * 4), no = c.fn; if (!o) { free(c.nt); return NULL; }
++    memcpy(o, w, (size_t)c.fn * 4); memcpy(&o[no], c.nt, c.nnt * 4); no += c.nnt;   // the new declarations end the global section
++    in_ep = 0;
++    for (uint32_t i = c.fn; i < nw;) { uint32_t n = w[i] >> 16, op = w[i] & 0xffff;
++        if (op == 54) in_ep = w[i + 2] == epfn; else if (op == 56) in_ep = 0;
++        if (model == 3 ? (op == 218 || op == 220) : (op == 253 && in_ep)) {
++            uint32_t ptr = var;
++            if (hasmem) { ptr = c.bound++; uint32_t d[5] = {5u << 16 | 65, pout4, ptr, var, cm}; memcpy(&o[no], d, sizeof d); no += 5; }   // OpAccessChain to the member
++            uint32_t p = c.bound++, z = c.bound++, ww = c.bound++, s = c.bound++, h = c.bound++, p2 = c.bound++;
++            uint32_t d[33] = {4u << 16 | 61, v4, p, ptr,          // OpLoad
++                              5u << 16 | 81, f32, z, p, 2,        // OpCompositeExtract .z
++                              5u << 16 | 81, f32, ww, p, 3,       // OpCompositeExtract .w
++                              5u << 16 | 129, f32, s, z, ww,      // OpFAdd z + w
++                              5u << 16 | 133, f32, h, s, chalf,   // OpFMul * 0.5
++                              6u << 16 | 82, v4, p2, h, p, 2,     // OpCompositeInsert .z
++                              3u << 16 | 62, ptr, p2};            // OpStore
++            memcpy(&o[no], d, sizeof d); no += 33; }
++        memcpy(&o[no], &w[i], n * 4); no += n; i += n; }
++    o[3] = c.bound; *onw = no; free(c.nt); return o;
++}
+ // Separate only GS buffer effects that do not drive its rasterization. User UBOs
+ // and textures could alias a written buffer, so this first path accepts only the
+ // host's immutable driver/support/constant segments and direct storage buffers.
+@@ -699,18 +763,19 @@
+ VkShaderModule vk_shader_module(vkshader_t *s, uint64_t um, uint64_t im, uint32_t xo, int fd, uint64_t vi) { extern int g_prof_on; extern uint64_t g_prof_ns[8]; struct timespec a, b; if (g_prof_on) clock_gettime(CLOCK_MONOTONIC, &a);
+     VkShaderModule m = vk_shader_module_(s, um, im, xo, fd, vi); if (g_prof_on) { clock_gettime(CLOCK_MONOTONIC, &b); g_prof_ns[3] += (uint64_t)((b.tv_sec - a.tv_sec) * 1000000000ll + (b.tv_nsec - a.tv_nsec)); } return m; }
+ static VkShaderModule vk_shader_module_(vkshader_t *s, uint64_t um, uint64_t im, uint32_t xo, int fd, uint64_t vi) {
+-    int dual = fd >> 1 & 1, at = fd >> 2 & 15; fd &= 1;   // fd bit 1: the dual-source variant; bits 2-5: the alpha test's function, its reference in vi
++    int dual = fd >> 1 & 1, at = fd >> 2 & 15, zr = fd >> 6 & 1; fd &= 1;   // fd bit 1: the dual-source variant; bits 2-5: the alpha test's function, its reference in vi; bit 6: z' = z/2 + w/2 (spv_z_remap)
+     if (fd && (s->stage != 1 || s->depth_repl)) fd = 0;
+     if (dual && s->stage != 1) dual = 0;
+     if (s->stage != 1) at = 0;
++    if (zr && (s->stage == 1 || s->stage == 5)) zr = 0;   // not for fragment or compute shaders
+     if (s->stage == 1 && !at) vi = 0;
+-    if (!(um | im | xo | (uint64_t)fd | (uint64_t)dual | (uint64_t)at | vi) || !s->spv) return s->mod;
++    if (!(um | im | xo | (uint64_t)fd | (uint64_t)dual | (uint64_t)at | (uint64_t)zr | vi) || !s->spv) return s->mod;
+     if (xo == 1u << 31) {   // DM_VK_SPV_ALT
+         pthread_mutex_lock(&g_sh_mu); for (int i = 0; i < s->nvar; i++) if (s->var[i].um == 0 && s->var[i].im == 0 && s->var[i].xo == xo) { VkShaderModule m = s->var[i].mod; pthread_mutex_unlock(&g_sh_mu); return m; }
+         VkShaderModule m = alt_module(s); if (s->nvar < 8) s->var[s->nvar++] = (typeof(s->var[0])){0, 0, xo, 0, m}; pthread_mutex_unlock(&g_sh_mu); return m; }
+     xo &= ~(1u << 31);
+     pthread_mutex_lock(&g_sh_mu);
+-    for (int i = 0; i < s->nvar; i++) if (s->var[i].um == um && s->var[i].im == im && s->var[i].xo == xo && s->var[i].fd == (fd | dual << 1 | at << 2) && s->var[i].vi == vi) { VkShaderModule m = s->var[i].mod; pthread_mutex_unlock(&g_sh_mu); return m; }
++    for (int i = 0; i < s->nvar; i++) if (s->var[i].um == um && s->var[i].im == im && s->var[i].xo == xo && s->var[i].fd == (fd | dual << 1 | at << 2 | zr << 6) && s->var[i].vi == vi) { VkShaderModule m = s->var[i].mod; pthread_mutex_unlock(&g_sh_mu); return m; }
+     uint16_t bind[64]; uint8_t kind[64]; int nb = 0;
+     for (int i = 0; i < s->nbind && i < 64; i++) if ((um | im) >> i & 1) { bind[nb] = s->b[i].binding; kind[nb++] = um >> i & 1 ? 1 : 2; }
+     uint32_t nw = s->nspv, *w = nb ? spv_int_images(s->spv, s->nspv, bind, kind, nb, &nw) : NULL; VkShaderModule m = s->mod;
+@@ -719,13 +784,17 @@
+     if (fd && (w || !(nb || xo))) { uint32_t n2 = 0, *w2 = spv_frag_depth(w ? w : s->spv, nw, &n2); free(w); w = w2; nw = n2; }
+     if (dual && (w || !(nb || xo || fd))) { uint32_t n2 = 0, *w2 = spv_dual(w ? w : s->spv, nw, &n2); free(w); w = w2; nw = n2; }
+     if (at && (w || !(nb || xo || fd || dual))) { uint32_t n2 = 0, *w2 = spv_alpha_test(w ? w : s->spv, nw, at, (uint32_t)vi, &n2); free(w); w = w2; nw = n2; }
+-    if (vi && s->stage == 0) { uint32_t n2 = 0, *w2 = spv_vertex_signedness(w ? w : s->spv, nw, vi, &n2); free(w); w = w2; nw = n2; }
++    int vs_vi = vi && s->stage == 0;
++    if (vs_vi) { uint32_t n2 = 0, *w2 = spv_vertex_signedness(w ? w : s->spv, nw, vi, &n2); free(w); w = w2; nw = n2; }
++    if (zr && (w || !(nb || xo || vs_vi))) { uint32_t n2 = 0, *w2 = spv_z_remap(w ? w : s->spv, nw, &n2); free(w); w = w2; nw = n2; }
++    static atomic_uint zr_made;   // z-remap-only variants: one log line each for the first few (every vertex shader of a GL-convention game gets one)
++    int quiet = zr && !(um | im | xo | (uint64_t)fd | (uint64_t)dual | (uint64_t)at | vi) && atomic_fetch_add(&zr_made, 1) >= 4;
+     if (w) { VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, (size_t)nw * 4, w};
+-        if (vkCreateShaderModule(V.dev, &ci, NULL, &m)) { m = s->mod; VKLOG("[RED] shader %016llx: its variant was refused (bindings %#llx / %#llx, outputs %#x, fragment depth %d, dual source %d, alpha test %d)", (unsigned long long)s->key, (unsigned long long)um, (unsigned long long)im, xo, fd, dual, at); }
+-        else VKLOG("shader %016llx: variant for bindings %#llx (uint texels) %#llx (int texels), outputs added %#x, fragment depth written %d, dual source %d, alpha test %d ref %08x", (unsigned long long)s->key, (unsigned long long)um, (unsigned long long)im, xo, fd, dual, at, at ? (uint32_t)vi : 0);
++        if (vkCreateShaderModule(V.dev, &ci, NULL, &m)) { m = s->mod; VKLOG("[RED] shader %016llx: its variant was refused (bindings %#llx / %#llx, outputs %#x, fragment depth %d, dual source %d, alpha test %d, z remap %d)", (unsigned long long)s->key, (unsigned long long)um, (unsigned long long)im, xo, fd, dual, at, zr); }
++        else if (!quiet) VKLOG("shader %016llx: variant for bindings %#llx (uint texels) %#llx (int texels), outputs added %#x, fragment depth written %d, dual source %d, alpha test %d ref %08x, z remap %d", (unsigned long long)s->key, (unsigned long long)um, (unsigned long long)im, xo, fd, dual, at, at ? (uint32_t)vi : 0, zr);
+         free(w); }
+-    else VKLOG("[RED] shader %016llx: no variant could be made (bindings %#llx / %#llx, outputs %#x, fragment depth %d, dual source %d, alpha test %d)", (unsigned long long)s->key, (unsigned long long)um, (unsigned long long)im, xo, fd, dual, at);
+-    if (s->nvar < 8) s->var[s->nvar++] = (typeof(s->var[0])){um, im, xo, fd | dual << 1 | at << 2, m, vi};
++    else VKLOG("[RED] shader %016llx: no variant could be made (bindings %#llx / %#llx, outputs %#x, fragment depth %d, dual source %d, alpha test %d, z remap %d)", (unsigned long long)s->key, (unsigned long long)um, (unsigned long long)im, xo, fd, dual, at, zr);
++    if (s->nvar < 8) s->var[s->nvar++] = (typeof(s->var[0])){um, im, xo, fd | dual << 1 | at << 2 | zr << 6, m, vi};
+     pthread_mutex_unlock(&g_sh_mu);
+     return m;
+ }
+--- a/nxnative/dm/android/gfx_vk_exec_pipelines.inc
++++ b/nxnative/dm/android/gfx_vk_exec_pipelines.inc
+@@ -325,9 +325,16 @@
+         uint32_t l = k->attr[a].loc; int kind = vertex_integer_kind((VkFormat)k->attr[a].fmt);
+         if ((kind == 2 && (stg[0]->local[1] >> l & 1)) || (kind == 1 && (stg[0]->local[2] >> l & 1))) vi_flip |= 1u << l;
+     }
++    // The GL depth convention without VK_EXT_depth_clip_control (Mali): the last vertex stage before rasterization writes z' = z/2 + w/2 (gfx_vk_shader.c spv_z_remap),
++    // or Vulkan clips everything with z < 0. Not for raster-discard (transform feedback) pipelines, whose captured positions keep the game's values.
++    // DM_VK_Z_REMAP=0 (start-up, A/B): left as is, as before
++    static int zr_on = -1; if (zr_on < 0) { const char *e = getenv("DM_VK_Z_REMAP"); zr_on = !V.has_depth_clip_ctl && !(e && *e && !atoi(e));
++        VKLOG("depth: GL-convention z %s (VK_EXT_depth_clip_control %s)", V.has_depth_clip_ctl ? "through depth clip control" : zr_on ? "remapped in the last vertex stage (DM_VK_Z_REMAP=0: left as is)" : "left as is (DM_VK_Z_REMAP=0)", V.has_depth_clip_ctl ? "yes" : "no"); }
++    int zr_last = !zr_on || !k->clip_neg1 || k->raster_discard ? -1 : stg[2] && !k->gs_split ? 2 : stg[2] ? -1 : 0;
+     for (int i = 0; i < 3; i++) if (stg[i] && !(i == 1 && k->raster_discard)) {
++        int zr = i == zr_last;
+         VkShaderModule mod = i == 2 && k->gs_split ? stg[i]->gs_mod[k->gs_split - 1] :
+-            vk_shader_module(stg[i], k->um[i], k->im[i], k->alt && !k->um[i] && !k->im[i] && !xo[i] ? 1u << 31 : xo[i], i == 1 ? (k->fdz ? 1 : 0) | (k->dual ? 2 : 0) | (int)k->atest << 2 : 0, i == 0 ? vi_flip : i == 1 ? k->aref : 0);
++            vk_shader_module(stg[i], k->um[i], k->im[i], k->alt && !k->um[i] && !k->im[i] && !xo[i] && !zr ? 1u << 31 : xo[i], i == 1 ? (k->fdz ? 1 : 0) | (k->dual ? 2 : 0) | (int)k->atest << 2 : zr << 6, i == 0 ? vi_flip : i == 1 ? k->aref : 0);
+         if (i == 0 && vi_scaled && mod == stg[0]->mod) {   // no vertex variant could be made (vk_shader_module fell back to the original): the integer fetch chosen above
+             // would feed a float input, which Vulkan leaves undefined. Skip the pipeline, as for a format with no fallback
+             static atomic_uchar noted_var; if (!atomic_exchange(&noted_var, 1))
+--- a/nxnative/dm/settings.tsv
++++ b/nxnative/dm/settings.tsv
+@@ -428,6 +428,7 @@
+ DM_VK_ZC_CHUNK_MB	int		profile	start	gfx_vk_core.c	the chunk size in MB that a memory pool over it is cut into (unset: 256 MB, or the largest of 128 / 64 / 32 MB that this gralloc takes when it refuses 256 MB, as an OPPO Pad's does for exactly 256)
+ DM_VK_ZEROCOPY_LAZY	int		debug	start	gfx_vk_core.c	which zero-copy pools get their buffer only when the GPU first uses them (vk_pool_of, pool_back: a slab's slot or a kept buffer as at creation; until then the game's own cached, swappable pages): `0` none; `1` also the chunks of pools over 256 MB (`ZC_CHUNK`; Pokopia on the Thor, 4.96 GB of pools of
+ DM_VK_ZEROCOPY_MAX_MB	int	0	profile	?	gfx_vk_core.c	pools above this many MB are not mapped zero-copy; 0 = no limit
++DM_VK_Z_REMAP	bool	1	debug	start	gfx_vk_exec.c	the GL depth convention (nvnDeviceSetDepthMode near = -w) on a device without VK_EXT_depth_clip_control (Mali): the last vertex stage writes z' = z/2 + w/2, or Vulkan clips everything with z < 0 (gfx_vk_shader.c spv_z_remap). 0 = left as is, as before (A/B)
+ DM_VSYNC_HZ	float		debug	?	hle_sdk16.c	
+ DM_WATCH	int		debug	?	crash.c	
+ DM_WATCH_SAMPLE	str		debug	?	crash.c	Mac diagnostics: when stuck, sample itself for 1 second and write the thread stacks to this path
